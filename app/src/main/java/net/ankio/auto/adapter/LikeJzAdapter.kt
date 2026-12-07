@@ -27,6 +27,7 @@ import org.ezbook.server.db.model.BillInfoModel
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.Locale
 
 /**
@@ -104,8 +105,14 @@ class LikeJzAdapter : IAppAdapter {
             val from = resolveAccount(bill.accountNameFrom, accounts)
             val to = resolveAccount(bill.accountNameTo, accounts)
 
-            // 4. 构造 SQL 并写入本 App 私有目录（App 自身有写权限）
-            val sqlFile = writeSqlFile(buildSql(bill, from, to))
+            // 4. 若是退款，用 Root 反查 Like记账 里的原支出流水 id（用于生成关联退款）
+            val refundSourceId = if (bill.type == BillType.IncomeRefund) {
+                findRefundSource(shell, pid, bill, from)
+            } else null
+            Logger.i("$TAG 退款反查原单: ${bill.type} -> $refundSourceId")
+
+            // 5. 构造 SQL 并写入本 App 私有目录（App 自身有写权限）
+            val sqlFile = writeSqlFile(buildSql(bill, from, to, refundSourceId))
 
             // 5. 以 root 把 SQL 拷到 /data/local/tmp（App 自身无权直接写该目录，且该路径跨命名空间可见）
             shell.runAsRoot("cp ${shellQuote(sqlFile)} $SQL_DEST && chmod 644 $SQL_DEST")
@@ -128,6 +135,31 @@ class LikeJzAdapter : IAppAdapter {
             shell.runAsRoot("pidof $PKG | awk '{print \$1}'").trim().ifEmpty { null }
         }
     }.getOrNull()
+
+    /**
+     * 退款反查：在 Like记账 库里找对应的原支出流水 id。
+     * 匹配条件：支出(is_income=0) + 商户(counterparty)相同 + 金额相同 + 时间在退款前90天内。
+     * 优先选时间最近、金额完全一致的一笔。找不到返回 null（降级为普通收入）。
+     */
+    private suspend fun findRefundSource(
+        shell: Shell, pid: String, bill: BillInfoModel, account: String
+    ): String? = runCatching {
+        val shop = bill.shopName.ifBlank { bill.cateName }
+            .replace("'", "''")
+        val amount = safeAmount(bill.money)
+        val refundAt = if (bill.time > 0) bill.time else System.currentTimeMillis()
+        val windowStart = refundAt - 90L * 24 * 60 * 60 * 1000  // 90 天
+        // SQL：按时间倒序，取最近的一笔同商户同金额支出
+        val q = "SELECT id FROM transactions WHERE is_income=0 " +
+                "AND deleted=0 AND amount=$amount " +
+                "AND at_ms BETWEEN $windowStart AND $refundAt " +
+                "AND (counterparty='$shop' OR note LIKE '%'||'$shop'||'%' OR category LIKE '%'||'$shop'||'%') " +
+                "ORDER BY at_ms DESC LIMIT 1;"
+        val qFile = writeSqlFile(q)
+        shell.runAsRoot("cp ${shellQuote(qFile)} $ACC_SQL_DEST && chmod 644 $ACC_SQL_DEST")
+        val out = shell.runAsRoot("nsenter -t $pid -m -- $SQLITE_DEST $DB_PATH < $ACC_SQL_DEST").trim()
+        out.lines().firstOrNull()?.takeIf { it.isNotBlank() && !it.contains("Error", true) }
+    }.onFailure { Logger.e("$TAG 退款反查失败", it) }.getOrNull()
 
     /**
      * 将 APK assets 中的 sqlite3 释放到 /data/local/tmp 并赋可执行权限。
@@ -222,7 +254,9 @@ class LikeJzAdapter : IAppAdapter {
     }
 
     /** 构造完整 SQL 脚本（含去重判断）。 */
-    private fun buildSql(bill: BillInfoModel, accountFrom: String, accountTo: String): String {
+    private fun buildSql(
+        bill: BillInfoModel, accountFrom: String, accountTo: String, refundSourceId: String? = null
+    ): String {
         val nowMs = System.currentTimeMillis()
         val atMs = if (bill.time > 0) bill.time else nowMs
         val clientId = DEFAULT_CLIENT_ID
@@ -255,9 +289,30 @@ class LikeJzAdapter : IAppAdapter {
                 category = sql("__cost_tx_transfer_in__"),
                 amount = amount, isIncome = 1, atMs = atMs,
                 note = sql(note), account = to, counterparty = from,
-                tags = "", ledger = sql(ledger), clientId = sql(clientId),
+                tags = sql(""), ledger = sql(ledger), clientId = sql(clientId),
                 nowMs = nowMs, fingerprint = sql("txfp_v1_${fingerprint}_in")
             ))
+        } else if (bill.type == BillType.IncomeRefund && !refundSourceId.isNullOrBlank()) {
+            // 退款（关联原支出）：refund_ 前缀 + category=退款 + note 带原流水 base64 + sync_rev=3
+            val refundId = "refund_$nowMs${fingerprint.take(8)}"
+            val sourceB64 = Base64.getEncoder().encodeToString(refundSourceId.toByteArray(Charsets.UTF_8))
+            val refundNote = "〔退款原流水:$sourceB64〕" + if (note.isNotBlank()) " $note" else ""
+            val shop = bill.shopName.ifEmpty { bill.cateName }
+            sb.append(insertRow(
+                id = sql(refundId),
+                category = sql("退款"),
+                amount = safeAmount(bill.money),
+                isIncome = 1, atMs = atMs,
+                note = sql(refundNote),
+                account = sql(accountFrom),
+                counterparty = sql(shop),
+                tags = sql(""), ledger = sql(ledger), clientId = sql(clientId),
+                nowMs = nowMs, fingerprint = sql("txfp_v1_refund_$fingerprint"),
+                syncRev = 3
+            ))
+            // 给原支出打「退款已结束」标记（幂等：用 NOT LIKE 避免重复追加）
+            sb.append("UPDATE transactions SET note = note || ' 〔退款已结束〕', sync_rev = 3 " +
+                      "WHERE id = ${sql(refundSourceId)} AND note NOT LIKE '%退款已结束%';\n")
         } else {
             val isIncome = when (bill.type) {
                 BillType.Income, BillType.IncomeReimbursement, BillType.IncomeRefund,
@@ -284,7 +339,8 @@ class LikeJzAdapter : IAppAdapter {
     private fun insertRow(
         id: String, category: String, amount: String, isIncome: Int, atMs: Long,
         note: String, account: String, counterparty: String, tags: String,
-        ledger: String, clientId: String, nowMs: Long, fingerprint: String
+        ledger: String, clientId: String, nowMs: Long, fingerprint: String,
+        syncRev: Int = 1
     ): String {
         // 时区偏移（分钟），Like记账用 at_offset_min 记录，默认 480（UTC+8）
         val offsetMin = 480
@@ -295,7 +351,7 @@ class LikeJzAdapter : IAppAdapter {
                deleted,client_id,at_offset_min,attachment_paths,source_fingerprint,field_versions)
             VALUES
               ($id,$category,$amount,$isIncome,$atMs,$note,$account,$counterparty,'',
-               0,$ledger,1,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,'');
+               0,$ledger,$syncRev,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,'');
         """.trimIndent() + "\n"
     }
 
