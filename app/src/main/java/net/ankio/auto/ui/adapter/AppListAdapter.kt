@@ -19,6 +19,7 @@ import android.content.Context
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import com.bumptech.glide.Glide
 import net.ankio.auto.databinding.AdapterAutoAppBinding
 import net.ankio.auto.storage.Logger
@@ -55,14 +56,21 @@ class AppListAdapter(
         val binding = holder.binding
         val installedApp = context.isAppInstalled(data.pkg)
 
-        // 优先使用系统图标（已安装）
-        val appIconDrawable = if (installedApp) getAppIcon(data.pkg) else null
-        if (appIconDrawable != null) {
-            binding.appIcon.setImageDrawable(appIconDrawable)
-        } else if (data.icon.startsWith("http")) {
-            Glide.with(binding.appIcon).load(data.icon).into(binding.appIcon)
-        } else {
-            binding.appIcon.setImageDrawable(null)
+        // 图标加载优先级：asset:内置图标 > http网络图标 > 系统图标
+        when {
+            data.icon.startsWith("asset:") -> {
+                val path = data.icon.removePrefix("asset:")
+                Glide.with(binding.appIcon)
+                    .load(Uri.parse("file:///android_asset/$path"))
+                    .into(binding.appIcon)
+            }
+            data.icon.startsWith("http") -> {
+                Glide.with(binding.appIcon).load(data.icon).into(binding.appIcon)
+            }
+            else -> {
+                val appIconDrawable = if (installedApp) getAppIcon(data.pkg) else null
+                binding.appIcon.setImageDrawable(appIconDrawable)
+            }
         }
 
         // 未安装时置灰
