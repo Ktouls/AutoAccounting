@@ -1,5 +1,6 @@
 package net.ankio.auto.ui.fragment.intro
 
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.view.View
 import androidx.core.net.toUri
@@ -55,8 +56,15 @@ class IntroPageAppFragment : BaseIntroPageFragment<FragmentIntroPageAppBinding>(
                 when {
                     app.icon.startsWith("asset:") -> {
                         val path = app.icon.removePrefix("asset:")
-                        val inputStream = runCatching { requireContext().assets.open(path) }.getOrNull()
-                        if (inputStream != null) Glide.with(this).load(inputStream).into(icon)
+                        val drawable = runCatching {
+                            requireContext().assets.open(path).use { input ->
+                                android.graphics.drawable.BitmapDrawable(
+                                    requireContext().resources,
+                                    BitmapFactory.decodeStream(input)
+                                )
+                            }
+                        }.getOrNull()
+                        if (drawable != null) icon.setImageDrawable(drawable)
                         else icon.setImageResource(R.mipmap.ic_launcher)
                     }
                     app.icon.startsWith("http") -> {

@@ -16,6 +16,7 @@
 package net.ankio.auto.ui.adapter
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.drawable.Drawable
@@ -59,9 +60,16 @@ class AppListAdapter(
         when {
             data.icon.startsWith("asset:") -> {
                 val path = data.icon.removePrefix("asset:")
-                val inputStream = runCatching { context.assets.open(path) }.getOrNull()
-                if (inputStream != null) {
-                    Glide.with(binding.appIcon).load(inputStream).into(binding.appIcon)
+                val drawable = runCatching {
+                    context.assets.open(path).use { input ->
+                        android.graphics.drawable.BitmapDrawable(
+                            context.resources,
+                            BitmapFactory.decodeStream(input)
+                        )
+                    }
+                }.getOrNull()
+                if (drawable != null) {
+                    binding.appIcon.setImageDrawable(drawable)
                 } else {
                     binding.appIcon.setImageDrawable(
                         if (installedApp) getAppIcon(data.pkg) else null
