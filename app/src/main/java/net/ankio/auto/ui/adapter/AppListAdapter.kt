@@ -19,7 +19,6 @@ import android.content.Context
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.drawable.Drawable
-import android.net.Uri
 import com.bumptech.glide.Glide
 import net.ankio.auto.databinding.AdapterAutoAppBinding
 import net.ankio.auto.storage.Logger
@@ -60,9 +59,14 @@ class AppListAdapter(
         when {
             data.icon.startsWith("asset:") -> {
                 val path = data.icon.removePrefix("asset:")
-                Glide.with(binding.appIcon)
-                    .load(Uri.parse("file:///android_asset/$path"))
-                    .into(binding.appIcon)
+                val inputStream = runCatching { context.assets.open(path) }.getOrNull()
+                if (inputStream != null) {
+                    Glide.with(binding.appIcon).load(inputStream).into(binding.appIcon)
+                } else {
+                    binding.appIcon.setImageDrawable(
+                        if (installedApp) getAppIcon(data.pkg) else null
+                    )
+                }
             }
             data.icon.startsWith("http") -> {
                 Glide.with(binding.appIcon).load(data.icon).into(binding.appIcon)

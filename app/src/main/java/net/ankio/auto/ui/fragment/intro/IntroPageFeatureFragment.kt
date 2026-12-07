@@ -63,7 +63,8 @@ class IntroPageFeatureFragment :
 
         // “下一步” 按钮
         binding.btnNext.setOnClickListener {
-            if (bookAdapter.supportSyncAssets()) {
+            val currentAdapter = AppAdapterManager.adapter()
+            if (currentAdapter.supportSyncAssets()) {
                 vm.pageRequest.value = IntroPagerAdapter.IntroPage.SYNC
             } else {
                 // 跳转默认配置页面
