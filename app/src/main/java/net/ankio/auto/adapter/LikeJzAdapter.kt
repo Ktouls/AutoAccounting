@@ -1,0 +1,256 @@
+/*
+ * Copyright (C) 2025 Ktouls
+ * Licensed under the Apache License, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *         http://www.apache.org/licenses/LICENSE-3.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *   limitations under the License.
+ */
+
+package net.ankio.auto.adapter
+
+import kotlinx.coroutines.runBlocking
+import net.ankio.auto.BuildConfig
+import net.ankio.auto.autoApp
+import net.ankio.auto.constant.BookFeatures
+import net.ankio.auto.storage.Logger
+import net.ankio.shell.Shell
+import org.ezbook.server.constant.BillAction
+import org.ezbook.server.constant.BillType
+import org.ezbook.server.db.model.BillInfoModel
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Locale
+
+/**
+ * Like记账（com.zyydxs.likejz）适配器。
+ *
+ * Like记账是 Flutter 应用，不提供公开的 URL Scheme 写账单接口，
+ * 因此本适配器通过 Root 权限直接写入其 sqflite 数据库 cost_ledger.db 的 transactions 表。
+ *
+ * 关键点：
+ * - KSU/APatch 环境下 root shell 处于独立挂载命名空间，需通过 nsenter -t <pid> -m 进入
+ *   目标 App 的挂载命名空间才能访问 /data/data/<pkg>/databases/ 真实路径与 WAL。
+ * - SQL 通过临时文件传给内置 sqlite3，避免命令行参数的长度与转义限制。
+ * - 写入采用「只增不改」策略：使用稳定 source_fingerprint 去重，重复记账不会产生两笔。
+ */
+class LikeJzAdapter : IAppAdapter {
+
+    companion object {
+        private const val TAG = "LikeJzAdapter"
+        private const val PKG = "com.zyydxs.likejz"
+        private const val DB_PATH = "/data/data/$PKG/databases/cost_ledger.db"
+        private const val SQLITE_ASSET = "aa_sqlite3_arm64"
+        private const val SQLITE_DEST = "/data/local/tmp/aa_sqlite3"
+        private const val SQL_FILE = "/data/local/tmp/aa_likejz_sync.sql"
+        private const val DEFAULT_CLIENT_ID = "1955dd5e-a18e-4cca-b9e9-425f9323095a"
+        private const val DEFAULT_LEDGER = "default"
+    }
+
+    override val pkg: String get() = PKG
+    override val link: String get() = "https://zyydxs.xyz/"
+    override val icon: String get() = ""
+    override val desc: String
+        get() = "Like记账：简洁清爽的记账 App。本适配器通过 Root 直写其本地数据库实现自动记账（需 Root）。"
+    override val name: String get() = "Like记账"
+
+    override fun features(): List<BookFeatures> = listOf(
+        BookFeatures.MULTI_BOOK,
+        BookFeatures.ASSET_MANAGE,
+        BookFeatures.TAG,
+        BookFeatures.FEE,
+    )
+
+    override fun supportSyncAssets(): Boolean = false
+    override fun syncAssets() {}
+    override fun syncWaitBills(billAction: BillAction, bookName: String) {}
+    override fun sleep(): Long = 0L
+
+    override fun syncBill(billInfoModel: BillInfoModel) {
+        runBlocking {
+            try {
+                writeBill(billInfoModel)
+                AppAdapterManager.markSynced(billInfoModel)
+            } catch (e: Exception) {
+                Logger.e("$TAG 同步失败: ${billInfoModel.id}", e)
+            }
+        }
+    }
+
+    private suspend fun writeBill(bill: BillInfoModel) {
+        // 1. 找到 Like记账 进程
+        val pid = findPid()
+        if (pid.isNullOrEmpty()) {
+            throw IllegalStateException("Like记账 未运行，请先启动它再记账")
+        }
+
+        Shell(BuildConfig.APPLICATION_ID).use { shell ->
+            // 2. 部署内置 sqlite3（仅首次或版本变化时）
+            deploySqlite(shell)
+
+            // 3. 构造 SQL 并写入临时文件
+            val sql = buildSql(bill)
+            writeSqlFile(sql)
+
+            // 4. 在目标 App 的挂载命名空间内执行
+            val cmd = "nsenter -t $pid -m -- $SQLITE_DEST $DB_PATH < $SQL_FILE"
+            val result = shell.runAsRoot(cmd)
+            Logger.i("$TAG 写入结果: $result")
+            if (result.contains("Error", ignoreCase = true) ||
+                result.contains("Parse error", ignoreCase = true)
+            ) {
+                throw IllegalStateException("写入数据库失败: $result")
+            }
+        }
+    }
+
+    /** 查找 Like记账 主进程 PID。 */
+    private suspend fun findPid(): String? = runCatching {
+        Shell(BuildConfig.APPLICATION_ID).use { shell ->
+            shell.runAsRoot("pidof $PKG | awk '{print \$1}'").trim().ifEmpty { null }
+        }
+    }.getOrNull()
+
+    /**
+     * 将 APK assets 中的 sqlite3 释放到 /data/local/tmp 并赋可执行权限。
+     * 通过校验产物大小避免重复拷贝。
+     */
+    private suspend fun deploySqlite(shell: Shell) {
+        val expectedSize = assetSize()
+        val check = shell.runAsRoot("test -x $SQLITE_DEST && stat -c %s $SQLITE_DEST 2>/dev/null || echo 0").trim()
+        if (check == expectedSize.toString()) return
+
+        val context = autoApp
+        val tmp = File(context.cacheDir, SQLITE_ASSET)
+        context.assets.open(SQLITE_ASSET).use { input ->
+            FileOutputStream(tmp).use { output -> input.copyTo(output) }
+        }
+        shell.runAsRoot("cp ${shellQuote(tmp.absolutePath)} $SQLITE_DEST && chmod 755 $SQLITE_DEST")
+        Logger.i("$TAG sqlite3 已部署, size=$expectedSize")
+    }
+
+    private fun assetSize(): Int = try {
+        autoApp.assets.open(SQLITE_ASSET).use { it.available() }
+    } catch (e: Exception) {
+        -1
+    }
+
+    /** 把 SQL 写到临时文件，供 sqlite3 重定向读取。 */
+    private fun writeSqlFile(sql: String) {
+        val f = File("/data/local/tmp/aa_likejz_sync.sql")
+        f.writeText(sql, Charsets.UTF_8)
+        f.setReadable(true, false)
+    }
+
+    /** 构造完整 SQL 脚本（含去重判断）。 */
+    private fun buildSql(bill: BillInfoModel): String {
+        val nowMs = System.currentTimeMillis()
+        val atMs = if (bill.time > 0) bill.time else nowMs
+        val clientId = DEFAULT_CLIENT_ID
+        val tags = bill.getTagList().joinToString("|")
+        val note = buildNote(bill)
+        val fingerprint = fingerprint(bill)
+        val ledger = if (bill.bookName.isNotBlank() && bill.bookName != "默认账本") {
+            DEFAULT_LEDGER // Like记账 目前仅单账本，统一写入 default
+        } else DEFAULT_LEDGER
+
+        val sb = StringBuilder()
+        sb.append("BEGIN IMMEDIATE;\n")
+
+        if (bill.type == BillType.Transfer) {
+            // 转账：成对写入（转出 + 转入），沿用 Like记账 的内部分类标记
+            val transferKey = fingerprint
+            val amount = safeAmount(bill.money)
+            val from = sql(bill.accountNameFrom.ifEmpty { "现金" })
+            val to = sql(bill.accountNameTo.ifEmpty { "现金" })
+            sb.append(insertRow(
+                id = sql("aa_to_$transferKey"),
+                category = sql("__cost_tx_transfer_out__"),
+                amount = amount, isIncome = 0, atMs = atMs,
+                note = sql(note), account = from, counterparty = to,
+                tags = sql(tags), ledger = sql(ledger), clientId = sql(clientId),
+                nowMs = nowMs, fingerprint = sql("txfp_v1_${fingerprint}_out")
+            ))
+            sb.append(insertRow(
+                id = sql("aa_ti_$transferKey"),
+                category = sql("__cost_tx_transfer_in__"),
+                amount = amount, isIncome = 1, atMs = atMs,
+                note = sql(note), account = to, counterparty = from,
+                tags = "", ledger = sql(ledger), clientId = sql(clientId),
+                nowMs = nowMs, fingerprint = sql("txfp_v1_${fingerprint}_in")
+            ))
+        } else {
+            val isIncome = when (bill.type) {
+                BillType.Income, BillType.IncomeReimbursement, BillType.IncomeRefund,
+                BillType.IncomeLending, BillType.IncomeRepayment -> 1
+                else -> 0
+            }
+            sb.append(insertRow(
+                id = sql("aa_${fingerprint}"),
+                category = sql(bill.cateName.ifEmpty { if (isIncome == 1) "收入进账/其他" else "日常/其他" }),
+                amount = safeAmount(bill.money),
+                isIncome = isIncome, atMs = atMs,
+                note = sql(note),
+                account = sql(bill.accountNameFrom.ifEmpty { "现金" }),
+                counterparty = sql(bill.shopName.ifEmpty { bill.cateName }),
+                tags = sql(tags), ledger = sql(ledger), clientId = sql(clientId),
+                nowMs = nowMs, fingerprint = sql("txfp_v1_$fingerprint")
+            ))
+        }
+        sb.append("COMMIT;\n")
+        return sb.toString()
+    }
+
+    /** 生成一行 INSERT（source_fingerprint 唯一索引负责去重）。 */
+    private fun insertRow(
+        id: String, category: String, amount: String, isIncome: Int, atMs: Long,
+        note: String, account: String, counterparty: String, tags: String,
+        ledger: String, clientId: String, nowMs: Long, fingerprint: String
+    ): String {
+        // 时区偏移（分钟），Like记账用 at_offset_min 记录，默认 480（UTC+8）
+        val offsetMin = 480
+        return """
+            INSERT OR IGNORE INTO transactions
+              (id,category,amount,is_income,at_ms,note,account_label,counterparty,pay_method,
+               accounting_excluded,ledger_id,sync_rev,upd_ms,tag_label,payer_label,list_amount,
+               deleted,client_id,at_offset_min,attachment_paths,source_fingerprint,field_versions)
+            VALUES
+              ($id,$category,$amount,$isIncome,$atMs,$note,$account,$counterparty,'',
+               0,$ledger,1,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,'');
+        """.trimIndent() + "\n"
+    }
+
+    /** 备注：保留原始备注 + 商户/商品信息，不追加「计入范围」等内部标记。 */
+    private fun buildNote(bill: BillInfoModel): String {
+        val parts = mutableListOf<String>()
+        if (bill.remark.isNotBlank()) parts.add(bill.remark.trim())
+        if (bill.shopItem.isNotBlank() && bill.shopItem != bill.shopName) parts.add(bill.shopItem.trim())
+        if (parts.isEmpty() && bill.channel.isNotBlank()) parts.add(bill.channel.trim())
+        return parts.joinToString(" ").take(200)
+    }
+
+    /** 稳定指纹：同一笔账单重复同步时不会重复入库。 */
+    private fun fingerprint(bill: BillInfoModel): String {
+        val raw = "${bill.id}|${bill.type}|${bill.money}|${bill.time}|${bill.cateName}|${bill.remark}|${bill.accountNameFrom}|${bill.accountNameTo}"
+        val md5 = MessageDigest.getInstance("MD5").digest(raw.toByteArray(Charsets.UTF_8))
+        return md5.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun safeAmount(v: Double): String {
+        val s = String.format(Locale.US, "%.2f", kotlin.math.abs(v))
+        return if (s == "0.00" && v != 0.0) String.format(Locale.US, "%.4f", kotlin.math.abs(v)) else s
+    }
+
+    /** SQLite 字符串字面量转义。 */
+    private fun sql(s: String): String = "'" + s.replace("'", "''") + "'"
+
+    /** shell 单引号转义。 */
+    private fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+}
