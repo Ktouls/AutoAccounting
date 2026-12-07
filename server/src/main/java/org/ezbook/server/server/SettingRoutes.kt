@@ -90,10 +90,6 @@ fun Route.settingRoutes() {
  * 依赖 SettingModel.key 的唯一索引，统一走 insert(onConflict = REPLACE)
  */
 suspend fun setByInner(key: String, value: String) {
-    Db.get().settingDao().insert(
-        SettingModel().apply {
-            this.key = key
-            this.value = value
-        }
-    )
+    // 用 set()：已存在的 key 走 update，避免普通 @Insert 冲突被忽略导致设置改不动
+    Db.get().settingDao().set(key, value)
 }
