@@ -51,11 +51,24 @@ class IntroPageAppFragment : BaseIntroPageFragment<FragmentIntroPageAppBinding>(
         apps.forEachIndexed { index, app ->
             val card = ExpandableCardView(requireContext()).apply {
                 enableTint(false)
-                // icon 可能是 URL，也可能是本地资源名
-                if (app.icon.startsWith("http")) {
-                    Glide.with(this).load(app.icon).into(icon)
-                } else {
-                    icon.setImageResource(R.mipmap.ic_launcher)
+                // icon 支持 asset: 内置图标 > http 网络图标 > 系统图标 > 默认
+                when {
+                    app.icon.startsWith("asset:") -> {
+                        val path = app.icon.removePrefix("asset:")
+                        val inputStream = runCatching { requireContext().assets.open(path) }.getOrNull()
+                        if (inputStream != null) Glide.with(this).load(inputStream).into(icon)
+                        else icon.setImageResource(R.mipmap.ic_launcher)
+                    }
+                    app.icon.startsWith("http") -> {
+                        Glide.with(this).load(app.icon).into(icon)
+                    }
+                    else -> {
+                        val installedIcon = runCatching {
+                            requireContext().packageManager.getApplicationIcon(app.pkg)
+                        }.getOrNull()
+                        if (installedIcon != null) icon.setImageDrawable(installedIcon)
+                        else icon.setImageResource(R.mipmap.ic_launcher)
+                    }
                 }
                 setTitle(app.name)
                 setDescription(app.desc)

@@ -658,7 +658,7 @@ object PrefManager {
     // -------- 高级功能 --------
     /** 调试模式开关 - 是否启用调试功能和日志 */
     var debugMode: Boolean
-        get() = getBoolean(Setting.DEBUG_MODE, BuildConfig.DEBUG)
+        get() = getBoolean(Setting.DEBUG_MODE, false)
         set(value) {
             putBoolean(Setting.DEBUG_MODE, value)
         }
