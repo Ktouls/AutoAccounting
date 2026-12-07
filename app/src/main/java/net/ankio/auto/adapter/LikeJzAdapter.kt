@@ -57,7 +57,7 @@ class LikeJzAdapter : IAppAdapter {
 
     override val pkg: String get() = PKG
     override val link: String get() = "https://zyydxs.xyz/#top"
-    override val icon: String get() = "asset:likejz_icon.png"
+    override val icon: String get() = ""
     override val desc: String
         get() = "Like记账：简洁清爽的记账 App。本适配器通过 Root 直写其本地数据库实现自动记账（需 Root）。"
     override val name: String get() = "Like记账"
