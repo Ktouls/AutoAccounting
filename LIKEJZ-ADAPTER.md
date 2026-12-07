@@ -51,4 +51,13 @@ Like记账是 Flutter 应用（`libapp.so` + `libflutter.so`），**不提供公
 - 记账时 **Like记账 需处于运行状态**（进程存在才能 nsenter）。
 - 在 AutoAccounting 设置 → 记账软件 中选择「Like记账」，正常自动记账/同步即可。
 
-实机已验证：写入一条测试账单后，Like记账首页立即正确显示金额、分类、备注、账户与时间（测试数据已清理）。
+## 真机测试结果（已完成）
+
+已在本机 KSU Root 环境完整走通链路并验证：
+
+1. 通过 `POST http://127.0.0.1:52045/bill/put` 插入 `state=Edited` 的测试账单；
+2. 在 AutoAccounting 首页点「同步」触发 `BillTool.syncBills()` → `LikeJzAdapter.syncBill()`；
+3. 日志显示 `LikeJzAdapter 写入结果:` 无报错，AutoAccounting 账单状态变 `Synced`；
+4. Like记账 数据库 `transactions` 表新增记录，首页正确显示「餐饮/午餐 ¥12.34、AA同步测试商户、AA适配器真机同步测试、微信、时间」（测试数据已全部清理）。
+
+修复记录：初版把 SQL 临时文件直接写到 `/data/local/tmp`，普通 App 无该目录写权限导致同步失败（日志 `FileOutputStream → IoBridge.open`）。已改为先写本 App `filesDir`，再由 root shell `cp` 到 `/data/local/tmp` 供 nsenter 读取，2026-12-08 复测通过。
