@@ -165,7 +165,7 @@ class LikeJzAdapter : IAppAdapter {
      * 读取 Like记账 当前所有账户名（含 details_json 里的识别别名）。
      * 返回 Set<账户名>，用于把 AA 的账户名匹配到 Like记账 真实账户。
      */
-    private suspend fun readAccounts(shell: Shell, pid: String): Set<String> {
+    private suspend fun readAccounts(shell: Shell, pid: String): Map<String, String> {
         val result = runCatching {
             // 用 sqlite3 把账户名 + details_json 里的 recognitionAliases 全部导出（| 分隔）
             val q = "SELECT name || '|' || COALESCE(details_json,'') FROM payment_accounts WHERE deleted=0;"
@@ -174,21 +174,25 @@ class LikeJzAdapter : IAppAdapter {
             shell.runAsRoot("nsenter -t $pid -m -- $SQLITE_DEST $DB_PATH < $ACC_SQL_DEST")
         }.getOrDefault("")
 
-        val names = mutableSetOf<String>()
+        // key = 账户名或识别别名，value = 真实账户名
+        val map = mutableMapOf<String, String>()
         result.lines().forEach { line ->
             val parts = line.split("|", limit = 2)
-            if (parts.isNotEmpty() && parts[0].isNotBlank()) names.add(parts[0].trim())
-            // 解析 details_json 中的 recognitionAliases（简单提取引号内的别名）
+            if (parts.isEmpty() || parts[0].isBlank()) return@forEach
+            val realName = parts[0].trim()
+            map[realName] = realName
+            // 解析 details_json 中的 recognitionAliases → 映射到真实账户名
             if (parts.size > 1) {
                 Regex("\"recognitionAliases\"\\s*:\\s*\\[([^]]*)]").find(parts[1])?.let { m ->
                     Regex("\"([^\"]+)\"").findAll(m.groupValues[1]).forEach { a ->
-                        if (a.groupValues[1].isNotBlank()) names.add(a.groupValues[1].trim())
+                        val alias = a.groupValues[1].trim()
+                        if (alias.isNotBlank()) map[alias] = realName
                     }
                 }
             }
         }
-        Logger.i("$TAG Like账户(${names.size}): ${names.take(20)}")
-        return names
+        Logger.i("$TAG Like账户映射(${map.size}): ${map.entries.take(25)}")
+        return map
     }
 
     /**
@@ -197,20 +201,22 @@ class LikeJzAdapter : IAppAdapter {
      * - 包含匹配（如「微信零钱」「零钱」命中「微信」）返回真实账户名
      * - 匹配不到回退「现金」
      */
-    private fun resolveAccount(raw: String, accounts: Set<String>): String {
+    private fun resolveAccount(raw: String, accountMap: Map<String, String>): String {
         if (raw.isBlank()) return "现金"
         val cleaned = raw.trim()
-        // 1. 精确命中
-        if (accounts.contains(cleaned)) return cleaned
-        // 2. 常见别名归一（AA 的原始名 → Like 常用名）
+        // 1. 精确命中（账户名或识别别名）→ 返回真实账户名
+        accountMap[cleaned]?.let { return it }
+        // 2. 包含匹配：映射键被 raw 包含，或 raw 被键包含 → 返回真实账户名
+        accountMap.entries.firstOrNull { (key, _) ->
+            key.isNotBlank() && (cleaned.contains(key) || key.contains(cleaned))
+        }?.let { return it.value }
+        // 3. 常见别名兜底归一
         val normalized = when {
             cleaned.contains("零钱") || cleaned.contains("微信") -> "微信"
-            cleaned.contains("支付宝") || cleaned.contains("余额宝") || cleaned.contains("花呗") -> "支付宝"
+            cleaned.contains("支付宝") || cleaned.contains("余额宝") -> "支付宝"
             else -> cleaned
         }
-        if (accounts.contains(normalized)) return normalized
-        // 3. 包含匹配：accounts 里的名字被 raw 包含，或 raw 被名字包含
-        accounts.firstOrNull { it.isNotBlank() && (cleaned.contains(it) || it.contains(cleaned)) }?.let { return it }
+        accountMap[normalized]?.let { return it }
         // 4. 回退
         return "现金"
     }
