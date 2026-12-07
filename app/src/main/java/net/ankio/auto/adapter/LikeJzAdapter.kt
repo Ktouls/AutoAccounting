@@ -323,7 +323,7 @@ class LikeJzAdapter : IAppAdapter {
                 counterparty = sql(shop),
                 tags = sql(""), ledger = sql(ledger), clientId = sql(clientId),
                 nowMs = nowMs, fingerprint = sql("txfp_v1_refund_$fingerprint"),
-                syncRev = 1, fieldVersions = sql(fv)
+                syncRev = 1, fieldVersions = sql(fv), dedupeRefund = true
             ))
             // 给原支出打「退款已结束」标记（幂等：用 NOT LIKE 避免重复追加）
             sb.append("UPDATE transactions SET note = note || ' 〔退款已结束〕', sync_rev = 4 " +
@@ -355,19 +355,25 @@ class LikeJzAdapter : IAppAdapter {
         id: String, category: String, amount: String, isIncome: Int, atMs: Long,
         note: String, account: String, counterparty: String, tags: String,
         ledger: String, clientId: String, nowMs: Long, fingerprint: String,
-        syncRev: Int = 1, fieldVersions: String = "''"
+        syncRev: Int = 1, fieldVersions: String = "''", dedupeRefund: Boolean = false
     ): String {
-        // 时区偏移（分钟），Like记账用 at_offset_min 记录，默认 480（UTC+8）
         val offsetMin = 480
-        return """
-            INSERT OR IGNORE INTO transactions
-              (id,category,amount,is_income,at_ms,note,account_label,counterparty,pay_method,
-               accounting_excluded,ledger_id,sync_rev,upd_ms,tag_label,payer_label,list_amount,
-               deleted,client_id,at_offset_min,attachment_paths,source_fingerprint,field_versions)
-            VALUES
-              ($id,$category,$amount,$isIncome,$atMs,$note,$account,$counterparty,'',
-               0,$ledger,$syncRev,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,$fieldVersions);
-        """.trimIndent() + "\n"
+        val columns = "(id,category,amount,is_income,at_ms,note,account_label,counterparty,pay_method," +
+                "accounting_excluded,ledger_id,sync_rev,upd_ms,tag_label,payer_label,list_amount," +
+                "deleted,client_id,at_offset_min,attachment_paths,source_fingerprint,field_versions)"
+        val values = "($id,$category,$amount,$isIncome,$atMs,$note,$account,$counterparty,''," +
+                "0,$ledger,$syncRev,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,$fieldVersions)"
+        // 退款去重：同一退款常被拼多多通知+微信通知+hook 多渠道重复捕获。
+        // 写入前检查近 300 秒是否已有同金额同商户的收入记录，有则跳过整条 INSERT。
+        return if (dedupeRefund) {
+            val guard = " WHERE NOT EXISTS (SELECT 1 FROM transactions t2 WHERE t2.deleted=0 " +
+                    "AND t2.is_income=1 AND t2.amount=$amount " +
+                    "AND t2.at_ms >= ${atMs - 300_000} AND t2.at_ms <= ${atMs + 300_000} " +
+                    "AND (t2.counterparty=$counterparty OR t2.note LIKE '%'||$counterparty||'%'))"
+            "INSERT OR IGNORE INTO transactions $columns SELECT ${values.removePrefix("(").removeSuffix(")")}${guard};\n"
+        } else {
+            "INSERT OR IGNORE INTO transactions $columns VALUES $values;\n"
+        }
     }
 
     /** 备注：保留原始备注 + 商户/商品信息，不追加「计入范围」等内部标记。 */
