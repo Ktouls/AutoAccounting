@@ -293,25 +293,40 @@ class LikeJzAdapter : IAppAdapter {
                 nowMs = nowMs, fingerprint = sql("txfp_v1_${fingerprint}_in")
             ))
         } else if (bill.type == BillType.IncomeRefund && !refundSourceId.isNullOrBlank()) {
-            // 退款（关联原支出）：refund_ 前缀 + category=退款 + note 带原流水 base64 + sync_rev=3
-            val refundId = "refund_$nowMs${fingerprint.take(8)}"
+            // 退款：与 Like记账 原生退款格式完全一致
+            //   id = refund_<毫秒时间戳>，note = 〔退款原流水:<base64原单id>〕，sync_rev=1
+            //   必须带完整 field_versions，否则 UI 无法解析标记，会把 base64 当文本露出
+            val refundId = "refund_$nowMs"
             val sourceB64 = Base64.getEncoder().encodeToString(refundSourceId.toByteArray(Charsets.UTF_8))
-            val refundNote = "〔退款原流水:$sourceB64〕" + if (note.isNotBlank()) " $note" else ""
+            val refundNote = "〔退款原流水:$sourceB64〕"
             val shop = bill.shopName.ifEmpty { bill.cateName }
+            val amountStr = safeAmount(bill.money)
+            // 按 Like记账 原生退款构造 field_versions（note 各字段 v=1, srv_ms=nowMs）
+            val fv = "{" +
+                    "\"category\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":\"退款\"}," +
+                    "\"amount\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":$amountStr}," +
+                    "\"is_income\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":1}," +
+                    "\"at_ms\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":$atMs}," +
+                    "\"note\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":\"$refundNote\"}," +
+                    "\"account_label\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":\"$accountFrom\"}," +
+                    "\"counterparty\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":\"$shop\"}," +
+                    "\"ledger_id\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":\"$ledger\"}," +
+                    "\"at_offset_min\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":480}," +
+                    "\"source_fingerprint\":{\"v\":1,\"srv_ms\":$nowMs,\"val\":\"txfp_v1_refund_$fingerprint\"}}"
             sb.append(insertRow(
                 id = sql(refundId),
                 category = sql("退款"),
-                amount = safeAmount(bill.money),
+                amount = amountStr,
                 isIncome = 1, atMs = atMs,
                 note = sql(refundNote),
                 account = sql(accountFrom),
                 counterparty = sql(shop),
                 tags = sql(""), ledger = sql(ledger), clientId = sql(clientId),
                 nowMs = nowMs, fingerprint = sql("txfp_v1_refund_$fingerprint"),
-                syncRev = 3
+                syncRev = 1, fieldVersions = sql(fv)
             ))
             // 给原支出打「退款已结束」标记（幂等：用 NOT LIKE 避免重复追加）
-            sb.append("UPDATE transactions SET note = note || ' 〔退款已结束〕', sync_rev = 3 " +
+            sb.append("UPDATE transactions SET note = note || ' 〔退款已结束〕', sync_rev = 4 " +
                       "WHERE id = ${sql(refundSourceId)} AND note NOT LIKE '%退款已结束%';\n")
         } else {
             val isIncome = when (bill.type) {
@@ -340,7 +355,7 @@ class LikeJzAdapter : IAppAdapter {
         id: String, category: String, amount: String, isIncome: Int, atMs: Long,
         note: String, account: String, counterparty: String, tags: String,
         ledger: String, clientId: String, nowMs: Long, fingerprint: String,
-        syncRev: Int = 1
+        syncRev: Int = 1, fieldVersions: String = "''"
     ): String {
         // 时区偏移（分钟），Like记账用 at_offset_min 记录，默认 480（UTC+8）
         val offsetMin = 480
@@ -351,7 +366,7 @@ class LikeJzAdapter : IAppAdapter {
                deleted,client_id,at_offset_min,attachment_paths,source_fingerprint,field_versions)
             VALUES
               ($id,$category,$amount,$isIncome,$atMs,$note,$account,$counterparty,'',
-               0,$ledger,$syncRev,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,'');
+               0,$ledger,$syncRev,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,$fieldVersions);
         """.trimIndent() + "\n"
     }
 
