@@ -50,6 +50,7 @@ class LikeJzAdapter : IAppAdapter {
         private const val SQLITE_ASSET = "aa_sqlite3_arm64"
         private const val SQLITE_DEST = "/data/local/tmp/aa_sqlite3"
         private const val SQL_DEST = "/data/local/tmp/aa_likejz_sync.sql"
+        private const val ACC_SQL_DEST = "/data/local/tmp/aa_likejz_accounts.sql"
         private const val DEFAULT_CLIENT_ID = "1955dd5e-a18e-4cca-b9e9-425f9323095a"
         private const val DEFAULT_LEDGER = "default"
     }
@@ -91,16 +92,25 @@ class LikeJzAdapter : IAppAdapter {
             throw IllegalStateException("Like记账 未运行，请先启动它再记账")
         }
 
-        // 3. 构造 SQL 并写入本 App 私有目录（App 自身有写权限）
-        val sqlFile = writeSqlFile(buildSql(bill))
-
         Shell(BuildConfig.APPLICATION_ID).use { shell ->
             // 1. 部署内置 sqlite3（仅首次或版本变化时）
             deploySqlite(shell)
-            // 2. 以 root 把 SQL 拷到 /data/local/tmp（App 自身无权直接写该目录，且该路径跨命名空间可见）
+
+            // 2. 读取 Like记账 的账户表（含识别别名），建立 别名→真实账户名 映射
+            val accounts = readAccounts(shell, pid)
+
+            // 3. 把账单里的账户名解析成 Like记账 里真实存在的账户名
+            //    （例如 AA 捕获的「零钱」→ Like记账 的「微信」）
+            val from = resolveAccount(bill.accountNameFrom, accounts)
+            val to = resolveAccount(bill.accountNameTo, accounts)
+
+            // 4. 构造 SQL 并写入本 App 私有目录（App 自身有写权限）
+            val sqlFile = writeSqlFile(buildSql(bill, from, to))
+
+            // 5. 以 root 把 SQL 拷到 /data/local/tmp（App 自身无权直接写该目录，且该路径跨命名空间可见）
             shell.runAsRoot("cp ${shellQuote(sqlFile)} $SQL_DEST && chmod 644 $SQL_DEST")
 
-            // 4. 在目标 App 的挂载命名空间内执行
+            // 6. 在目标 App 的挂载命名空间内执行
             val cmd = "nsenter -t $pid -m -- $SQLITE_DEST $DB_PATH < $SQL_DEST"
             val result = shell.runAsRoot(cmd)
             Logger.i("$TAG 写入结果: $result")
@@ -151,8 +161,62 @@ class LikeJzAdapter : IAppAdapter {
         return f.absolutePath
     }
 
+    /**
+     * 读取 Like记账 当前所有账户名（含 details_json 里的识别别名）。
+     * 返回 Set<账户名>，用于把 AA 的账户名匹配到 Like记账 真实账户。
+     */
+    private suspend fun readAccounts(shell: Shell, pid: String): Set<String> {
+        val result = runCatching {
+            // 用 sqlite3 把账户名 + details_json 里的 recognitionAliases 全部导出（| 分隔）
+            val q = "SELECT name || '|' || COALESCE(details_json,'') FROM payment_accounts WHERE deleted=0;"
+            val accSqlFile = writeSqlFile(q)
+            shell.runAsRoot("cp ${shellQuote(accSqlFile)} $ACC_SQL_DEST && chmod 644 $ACC_SQL_DEST")
+            shell.runAsRoot("nsenter -t $pid -m -- $SQLITE_DEST $DB_PATH < $ACC_SQL_DEST")
+        }.getOrDefault("")
+
+        val names = mutableSetOf<String>()
+        result.lines().forEach { line ->
+            val parts = line.split("|", limit = 2)
+            if (parts.isNotEmpty() && parts[0].isNotBlank()) names.add(parts[0].trim())
+            // 解析 details_json 中的 recognitionAliases（简单提取引号内的别名）
+            if (parts.size > 1) {
+                Regex("\"recognitionAliases\"\\s*:\\s*\\[([^]]*)]").find(parts[1])?.let { m ->
+                    Regex("\"([^\"]+)\"").findAll(m.groupValues[1]).forEach { a ->
+                        if (a.groupValues[1].isNotBlank()) names.add(a.groupValues[1].trim())
+                    }
+                }
+            }
+        }
+        Logger.i("$TAG Like账户(${names.size}): ${names.take(20)}")
+        return names
+    }
+
+    /**
+     * 把 AA 的账户名解析成 Like记账 里真实存在的账户名。
+     * - 精确匹配（账户名或别名）直接返回 Like记账 的真实账户名
+     * - 包含匹配（如「微信零钱」「零钱」命中「微信」）返回真实账户名
+     * - 匹配不到回退「现金」
+     */
+    private fun resolveAccount(raw: String, accounts: Set<String>): String {
+        if (raw.isBlank()) return "现金"
+        val cleaned = raw.trim()
+        // 1. 精确命中
+        if (accounts.contains(cleaned)) return cleaned
+        // 2. 常见别名归一（AA 的原始名 → Like 常用名）
+        val normalized = when {
+            cleaned.contains("零钱") || cleaned.contains("微信") -> "微信"
+            cleaned.contains("支付宝") || cleaned.contains("余额宝") || cleaned.contains("花呗") -> "支付宝"
+            else -> cleaned
+        }
+        if (accounts.contains(normalized)) return normalized
+        // 3. 包含匹配：accounts 里的名字被 raw 包含，或 raw 被名字包含
+        accounts.firstOrNull { it.isNotBlank() && (cleaned.contains(it) || it.contains(cleaned)) }?.let { return it }
+        // 4. 回退
+        return "现金"
+    }
+
     /** 构造完整 SQL 脚本（含去重判断）。 */
-    private fun buildSql(bill: BillInfoModel): String {
+    private fun buildSql(bill: BillInfoModel, accountFrom: String, accountTo: String): String {
         val nowMs = System.currentTimeMillis()
         val atMs = if (bill.time > 0) bill.time else nowMs
         val clientId = DEFAULT_CLIENT_ID
@@ -170,8 +234,8 @@ class LikeJzAdapter : IAppAdapter {
             // 转账：成对写入（转出 + 转入），沿用 Like记账 的内部分类标记
             val transferKey = fingerprint
             val amount = safeAmount(bill.money)
-            val from = sql(bill.accountNameFrom.ifEmpty { "现金" })
-            val to = sql(bill.accountNameTo.ifEmpty { "现金" })
+            val from = sql(accountFrom)
+            val to = sql(accountTo)
             sb.append(insertRow(
                 id = sql("aa_to_$transferKey"),
                 category = sql("__cost_tx_transfer_out__"),
@@ -200,7 +264,7 @@ class LikeJzAdapter : IAppAdapter {
                 amount = safeAmount(bill.money),
                 isIncome = isIncome, atMs = atMs,
                 note = sql(note),
-                account = sql(bill.accountNameFrom.ifEmpty { "现金" }),
+                account = sql(accountFrom),
                 counterparty = sql(bill.shopName.ifEmpty { bill.cateName }),
                 tags = sql(tags), ledger = sql(ledger), clientId = sql(clientId),
                 nowMs = nowMs, fingerprint = sql("txfp_v1_$fingerprint")
