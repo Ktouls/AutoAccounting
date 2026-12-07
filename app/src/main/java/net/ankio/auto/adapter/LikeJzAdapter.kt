@@ -49,7 +49,7 @@ class LikeJzAdapter : IAppAdapter {
         private const val DB_PATH = "/data/data/$PKG/databases/cost_ledger.db"
         private const val SQLITE_ASSET = "aa_sqlite3_arm64"
         private const val SQLITE_DEST = "/data/local/tmp/aa_sqlite3"
-        private const val SQL_FILE = "/data/local/tmp/aa_likejz_sync.sql"
+        private const val SQL_DEST = "/data/local/tmp/aa_likejz_sync.sql"
         private const val DEFAULT_CLIENT_ID = "1955dd5e-a18e-4cca-b9e9-425f9323095a"
         private const val DEFAULT_LEDGER = "default"
     }
@@ -91,16 +91,17 @@ class LikeJzAdapter : IAppAdapter {
             throw IllegalStateException("Like记账 未运行，请先启动它再记账")
         }
 
-        Shell(BuildConfig.APPLICATION_ID).use { shell ->
-            // 2. 部署内置 sqlite3（仅首次或版本变化时）
-            deploySqlite(shell)
+        // 3. 构造 SQL 并写入本 App 私有目录（App 自身有写权限）
+        val sqlFile = writeSqlFile(buildSql(bill))
 
-            // 3. 构造 SQL 并写入临时文件
-            val sql = buildSql(bill)
-            writeSqlFile(sql)
+        Shell(BuildConfig.APPLICATION_ID).use { shell ->
+            // 1. 部署内置 sqlite3（仅首次或版本变化时）
+            deploySqlite(shell)
+            // 2. 以 root 把 SQL 拷到 /data/local/tmp（App 自身无权直接写该目录，且该路径跨命名空间可见）
+            shell.runAsRoot("cp ${shellQuote(sqlFile)} $SQL_DEST && chmod 644 $SQL_DEST")
 
             // 4. 在目标 App 的挂载命名空间内执行
-            val cmd = "nsenter -t $pid -m -- $SQLITE_DEST $DB_PATH < $SQL_FILE"
+            val cmd = "nsenter -t $pid -m -- $SQLITE_DEST $DB_PATH < $SQL_DEST"
             val result = shell.runAsRoot(cmd)
             Logger.i("$TAG 写入结果: $result")
             if (result.contains("Error", ignoreCase = true) ||
@@ -142,11 +143,12 @@ class LikeJzAdapter : IAppAdapter {
         -1
     }
 
-    /** 把 SQL 写到临时文件，供 sqlite3 重定向读取。 */
-    private fun writeSqlFile(sql: String) {
-        val f = File("/data/local/tmp/aa_likejz_sync.sql")
+    /** 把 SQL 写到本 App 私有文件，返回路径供 root shell 读取（普通 App 无权写 /data/local/tmp）。 */
+    private fun writeSqlFile(sql: String): String {
+        val f = File(autoApp.filesDir, "aa_likejz_sync.sql")
         f.writeText(sql, Charsets.UTF_8)
         f.setReadable(true, false)
+        return f.absolutePath
     }
 
     /** 构造完整 SQL 脚本（含去重判断）。 */
