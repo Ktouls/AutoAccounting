@@ -17,3 +17,7 @@ local.properties
 /app/lspatch/release/*
 /app/lspatch/base.apk
 /.cursor
+# Release keystore (never commit)
+*.jks
+*.keystore
+.kotlin/

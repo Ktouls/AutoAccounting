@@ -63,6 +63,15 @@ android {
     compileSdk = 36
 
 
+    signingConfigs {
+        create("likejzRelease") {
+            storeFile = file("likejz-release.jks")
+            storePassword = providers.environmentVariable("LIKEJZ_STORE_PASSWORD").orElse("likejz2026").get()
+            keyAlias = "likejz"
+            keyPassword = providers.environmentVariable("LIKEJZ_KEY_PASSWORD").orElse("likejz2026").get()
+        }
+    }
+
     defaultConfig {
         applicationId = "net.ankio.auto"
         minSdk = 29
@@ -100,7 +109,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("likejzRelease")
         }
     }
 
