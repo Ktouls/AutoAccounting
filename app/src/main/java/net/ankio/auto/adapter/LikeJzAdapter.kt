@@ -106,13 +106,14 @@ class LikeJzAdapter : IAppAdapter {
             val to = resolveAccount(bill.accountNameTo, accounts)
 
             // 4. 若是退款，用 Root 反查 Like记账 里的原支出流水 id（用于生成关联退款）
-            val refundSourceId = if (bill.type == BillType.IncomeRefund) {
+            val refundSource = if (bill.type == BillType.IncomeRefund || bill.type == BillType.Income) {
                 findRefundSource(shell, pid, bill, from)
             } else null
+            val refundSourceId = refundSource?.first
             Logger.i("$TAG 退款反查原单: ${bill.type} -> $refundSourceId")
 
             // 5. 构造 SQL 并写入本 App 私有目录（App 自身有写权限）
-            val sqlFile = writeSqlFile(buildSql(bill, from, to, refundSourceId))
+            val sqlFile = writeSqlFile(buildSql(bill, from, to, refundSourceId, refundSource?.second))
 
             // 5. 以 root 把 SQL 拷到 /data/local/tmp（App 自身无权直接写该目录，且该路径跨命名空间可见）
             shell.runAsRoot("cp ${shellQuote(sqlFile)} $SQL_DEST && chmod 644 $SQL_DEST")
@@ -143,22 +144,26 @@ class LikeJzAdapter : IAppAdapter {
      */
     private suspend fun findRefundSource(
         shell: Shell, pid: String, bill: BillInfoModel, account: String
-    ): String? = runCatching {
+    ): Pair<String, String>? = runCatching {
         val shop = bill.shopName.ifBlank { bill.cateName }
             .replace("'", "''")
         val amount = safeAmount(bill.money)
         val refundAt = if (bill.time > 0) bill.time else System.currentTimeMillis()
         val windowStart = refundAt - 90L * 24 * 60 * 60 * 1000  // 90 天
         // SQL：按时间倒序，取最近的一笔同商户同金额支出
-        val q = "SELECT id FROM transactions WHERE is_income=0 " +
+        val q = "SELECT id || '|' || category FROM transactions WHERE is_income=0 " +
                 "AND deleted=0 AND amount=$amount " +
-                "AND at_ms BETWEEN $windowStart AND $refundAt " +
-                "AND (counterparty='$shop' OR note LIKE '%'||'$shop'||'%' OR category LIKE '%'||'$shop'||'%') " +
+                "AND at_ms >= $windowStart " +
+                "AND (counterparty='$shop' OR '$shop' LIKE '%'||counterparty||'%' " +
+                "OR counterparty LIKE '%'||'$shop'||'%' OR note LIKE '%'||counterparty||'%') " +
                 "ORDER BY at_ms DESC LIMIT 1;"
         val qFile = writeSqlFile(q)
         shell.runAsRoot("cp ${shellQuote(qFile)} $ACC_SQL_DEST && chmod 644 $ACC_SQL_DEST")
         val out = shell.runAsRoot("nsenter -t $pid -m -- $SQLITE_DEST $DB_PATH < $ACC_SQL_DEST").trim()
-        out.lines().firstOrNull()?.takeIf { it.isNotBlank() && !it.contains("Error", true) }
+        val line = out.lines().firstOrNull()?.takeIf { it.isNotBlank() && !it.contains("Error", true) }
+            ?: return@runCatching null
+        val parts = line.split("|", limit = 2)
+        if (parts[0].isBlank()) null else Pair(parts[0], parts.getOrElse(1) { "" })
     }.onFailure { Logger.e("$TAG 退款反查失败", it) }.getOrNull()
 
     /**
@@ -255,7 +260,8 @@ class LikeJzAdapter : IAppAdapter {
 
     /** 构造完整 SQL 脚本（含去重判断）。 */
     private fun buildSql(
-        bill: BillInfoModel, accountFrom: String, accountTo: String, refundSourceId: String? = null
+        bill: BillInfoModel, accountFrom: String, accountTo: String, refundSourceId: String? = null,
+        sourceCategory: String? = null
     ): String {
         val nowMs = System.currentTimeMillis()
         val atMs = if (bill.time > 0) bill.time else nowMs
@@ -336,14 +342,18 @@ class LikeJzAdapter : IAppAdapter {
             }
             sb.append(insertRow(
                 id = sql("aa_${fingerprint}"),
-                category = sql(bill.cateName.ifEmpty { if (isIncome == 1) "收入进账/其他" else "日常/其他" }),
+                category = sql(
+                    if (isIncome == 1 && !sourceCategory.isNullOrBlank()) sourceCategory
+                    else bill.cateName.ifEmpty { if (isIncome == 1) "收入进账/其他" else "日常/其他" }
+                ),
                 amount = safeAmount(bill.money),
                 isIncome = isIncome, atMs = atMs,
                 note = sql(note),
                 account = sql(accountFrom),
                 counterparty = sql(bill.shopName.ifEmpty { bill.cateName }),
                 tags = sql(tags), ledger = sql(ledger), clientId = sql(clientId),
-                nowMs = nowMs, fingerprint = sql("txfp_v1_$fingerprint")
+                nowMs = nowMs, fingerprint = sql("txfp_v1_$fingerprint"),
+                dedupeIncome = (isIncome == 1)
             ))
         }
         sb.append("COMMIT;\n")
@@ -355,7 +365,7 @@ class LikeJzAdapter : IAppAdapter {
         id: String, category: String, amount: String, isIncome: Int, atMs: Long,
         note: String, account: String, counterparty: String, tags: String,
         ledger: String, clientId: String, nowMs: Long, fingerprint: String,
-        syncRev: Int = 1, fieldVersions: String = "''", dedupeRefund: Boolean = false
+        syncRev: Int = 1, fieldVersions: String = "''", dedupeRefund: Boolean = false, dedupeIncome: Boolean = false
     ): String {
         val offsetMin = 480
         val columns = "(id,category,amount,is_income,at_ms,note,account_label,counterparty,pay_method," +
@@ -365,7 +375,7 @@ class LikeJzAdapter : IAppAdapter {
                 "0,$ledger,$syncRev,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,$fieldVersions)"
         // 退款去重：同一退款常被拼多多通知+微信通知+hook 多渠道重复捕获。
         // 写入前检查近 300 秒是否已有同金额同商户的收入记录，有则跳过整条 INSERT。
-        return if (dedupeRefund) {
+        return if (dedupeRefund || dedupeIncome) {
             val guard = " WHERE NOT EXISTS (SELECT 1 FROM transactions t2 WHERE t2.deleted=0 " +
                     "AND t2.is_income=1 AND t2.amount=$amount " +
                     "AND t2.at_ms >= ${atMs - 300_000} AND t2.at_ms <= ${atMs + 300_000} " +
