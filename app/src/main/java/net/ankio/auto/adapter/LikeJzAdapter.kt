@@ -654,7 +654,12 @@ class LikeJzAdapter : IAppAdapter {
                 counterparty = sql(bill.shopName.ifEmpty { bill.cateName }),
                 tags = sql(tags), ledger = sql(ledger), clientId = sql(clientId),
                 nowMs = nowMs, fingerprint = sql("txfp_v1_$fingerprint"),
-                dedupeIncome = true
+                dedupeIncome = true,
+                dedupeLong = (isIncome == 1 && (
+                    bill.shopName.contains("拼多多") || bill.shopName.contains("淘宝") ||
+                    bill.shopName.contains("天猫") || bill.shopName.contains("京东") ||
+                    bill.shopName.contains("退款") || bill.remark.contains("退款") ||
+                    bill.cateName.contains("退款")))
             ))
         }
         sb.append("COMMIT;\n")
@@ -666,7 +671,7 @@ class LikeJzAdapter : IAppAdapter {
         id: String, category: String, amount: String, isIncome: Int, atMs: Long,
         note: String, account: String, counterparty: String, tags: String,
         ledger: String, clientId: String, nowMs: Long, fingerprint: String,
-        syncRev: Int = 1, fieldVersions: String = "''", dedupeRefund: Boolean = false, dedupeIncome: Boolean = false
+        syncRev: Int = 1, fieldVersions: String = "''", dedupeRefund: Boolean = false, dedupeIncome: Boolean = false, dedupeLong: Boolean = false
     ): String {
         val offsetMin = 480
         val columns = "(id,category,amount,is_income,at_ms,note,account_label,counterparty,pay_method," +
@@ -676,12 +681,13 @@ class LikeJzAdapter : IAppAdapter {
                 "0,$ledger,$syncRev,$nowMs,$tags,'',NULL,0,$clientId,$offsetMin,'',$fingerprint,$fieldVersions)"
         // 退款去重：同一退款常被拼多多通知+微信通知+hook 多渠道重复捕获。
         // 写入前检查近 300 秒是否已有同金额同商户的收入记录，有则跳过整条 INSERT。
-        return if (dedupeRefund || dedupeIncome) {
-            // 去重：近 300 秒内同金额、同收支方向的账单视为重复（多渠道采集会产生同金额多笔）。
-            // 不比较商户名：同一退款不同渠道的商户名可能不同（拼多多/拼多多平台商户/其他）。
+        return if (dedupeRefund || dedupeIncome || dedupeLong) {
+            // 退款通知可能延迟半小时甚至更久才到，用长窗口（24小时）；普通收支用 300 秒短窗口。
+            // 同金额、同收支方向视为重复；不比较商户名（多渠道商户名可能不同）。
+            val window = if (dedupeRefund || dedupeLong) 24L * 60 * 60 * 1000 else 300_000L
             val guard = " WHERE NOT EXISTS (SELECT 1 FROM transactions t2 WHERE t2.deleted=0 " +
                     "AND t2.is_income=$isIncome AND t2.amount=$amount " +
-                    "AND t2.at_ms >= ${atMs - 300_000} AND t2.at_ms <= ${atMs + 300_000})"
+                    "AND t2.at_ms >= ${atMs - window} AND t2.at_ms <= ${atMs + window})"
             "INSERT OR IGNORE INTO transactions $columns SELECT ${values.removePrefix("(").removeSuffix(")")}${guard};\n"
         } else {
             "INSERT OR IGNORE INTO transactions $columns VALUES $values;\n"
