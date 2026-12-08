@@ -654,7 +654,7 @@ class LikeJzAdapter : IAppAdapter {
                 counterparty = sql(bill.shopName.ifEmpty { bill.cateName }),
                 tags = sql(tags), ledger = sql(ledger), clientId = sql(clientId),
                 nowMs = nowMs, fingerprint = sql("txfp_v1_$fingerprint"),
-                dedupeIncome = (isIncome == 1)
+                dedupeIncome = true
             ))
         }
         sb.append("COMMIT;\n")
@@ -677,10 +677,11 @@ class LikeJzAdapter : IAppAdapter {
         // 退款去重：同一退款常被拼多多通知+微信通知+hook 多渠道重复捕获。
         // 写入前检查近 300 秒是否已有同金额同商户的收入记录，有则跳过整条 INSERT。
         return if (dedupeRefund || dedupeIncome) {
+            // 去重：近 300 秒内同金额、同收支方向的账单视为重复（多渠道采集会产生同金额多笔）。
+            // 不比较商户名：同一退款不同渠道的商户名可能不同（拼多多/拼多多平台商户/其他）。
             val guard = " WHERE NOT EXISTS (SELECT 1 FROM transactions t2 WHERE t2.deleted=0 " +
-                    "AND t2.is_income=1 AND t2.amount=$amount " +
-                    "AND t2.at_ms >= ${atMs - 300_000} AND t2.at_ms <= ${atMs + 300_000} " +
-                    "AND (t2.counterparty=$counterparty OR t2.note LIKE '%'||$counterparty||'%'))"
+                    "AND t2.is_income=$isIncome AND t2.amount=$amount " +
+                    "AND t2.at_ms >= ${atMs - 300_000} AND t2.at_ms <= ${atMs + 300_000})"
             "INSERT OR IGNORE INTO transactions $columns SELECT ${values.removePrefix("(").removeSuffix(")")}${guard};\n"
         } else {
             "INSERT OR IGNORE INTO transactions $columns VALUES $values;\n"
